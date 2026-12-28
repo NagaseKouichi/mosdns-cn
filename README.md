@@ -141,6 +141,10 @@ lazy cache 的设计参考了 RFC 8767。应答会在缓存中存留 `--lazy-cac
 - UDP: `8.8.8.8`, `208.67.222.222:443`。
 - TCP: `tcp://8.8.8.8`。
 - DoT: IP 直连 `tls://8.8.8.8` ，域名 `tls://dns.google`。
+- DoQ（[RFC 9250](https://www.rfc-editor.org/rfc/rfc9250)）：`quic://dns.adguard-dns.com`，也支持 `doq://`。默认使用 UDP 853，支持指定端口和 IPv6，如 `quic://[2001:db8::1]:8853`。
+  - 可用于 `--upstream`、`--local-upstream` 和 `--remote-upstream`，也可与其他协议混用。多个查询复用一个 QUIC 连接，每个查询使用独立的双向流。
+  - 例如 `mosdns-cn -s :5353 --upstream "quic://dns.adguard-dns.com?netaddr=94.140.14.14&keepalive=30"`。连接指定 IP，仍按 URL 中的域名校验证书。使用自签名证书时可通过 `--ca` 指定信任的证书。
+  - DoQ 不支持 `socks5`、`enable_http3=true` 或 `enable_pipeline=true`。
 - DoH: IP 直连 `https://8.8.8.8/dns-query` ，域名 `https://dns.google/dns-query` 。
 - UDPME: `udpme://8.8.8.8`。
   - 这是个能过滤掉 UDP 抢答应答的方案。仍然是 UDP 协议。服务器必须支持 EDNS0。如果抢答者不支持 EDNS0，则可以 100% 过滤抢答应答。
@@ -161,7 +165,7 @@ lazy cache 的设计参考了 RFC 8767。应答会在缓存中存留 `--lazy-cac
   - 已知 DNSPod，Google 和 Cloudflare 的 TCP/DoT 是支持该模式的。大多数知名公用 DNS 服务器都支持该模式。
   - [mosdns](https://github.com/IrineSistiana/mosdns) 有一个命令可以探测服务器是否支持 pipeline。
   - e.g. `tls://8.8.8.8?enable_pipeline=true`
-- `keepalive`: TCP/DoT/DoH 连接复用最长空连接保持时间。单位: 秒。默认: TCP/DoT: 10。DoH: 30。一般不需要改。
+- `keepalive`: TCP/DoT/DoH/DoQ 连接复用最长空连接保持时间。单位: 秒。默认: TCP/DoT: 10。DoH/DoQ: 30。一般不需要改。
   - e.g. `tls://8.8.8.8?keepalive=10`
 - 如需同时设置多个参数，在地址后加 `?` 然后参数之间用 `&` 分隔
   - e.g. `tls://dns.google?netaddr=8.8.8.8:853&keepalive=10&socks5=127.0.0.1:1080`

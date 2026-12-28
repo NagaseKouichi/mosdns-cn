@@ -55,6 +55,10 @@ import (
 var version = "dev/unknown"
 
 type Opt struct {
+	CheckCN           string   `long:"check-cn" description:"Validate a downloaded CN GeoIP file and exit" yaml:"-"`
+	DNSCatalog        string   `long:"dns-catalog" description:"LuCI DNS directory: list, update, manual, remove or comma-separated endpoint IDs" yaml:"-"`
+	CatalogEntries    string   `long:"catalog-entries" description:"Manual DNS URLs or ID for removal" yaml:"-"`
+	CatalogSource     string   `long:"catalog-source" description:"HTTPS JSON URL for --dns-catalog update" yaml:"-"`
 	ConfigFile        string   `long:"config" description:"Load settings from the yaml file" yaml:"-"`
 	ServerAddr        string   `short:"s" long:"server" description:"Server address" yaml:"server_addr"`
 	CacheSize         int      `short:"c" long:"cache" description:"Cache size"  yaml:"cache_size"`
@@ -71,7 +75,7 @@ type Opt struct {
 	LogFile           string   `long:"log-file" description:"Write logs to a file" yaml:"log_file"`
 
 	// simple forwarder
-	Upstream []string `long:"upstream" description:"Upstream" yaml:"upstream"`
+	Upstream []string `long:"upstream" description:"Upstream (including quic://host[:port])" yaml:"upstream"`
 
 	// local/remote forwarder
 	LocalUpstream  []string `long:"local-upstream" description:"Local upstream" yaml:"local_upstream"` // required if Upstream is empty
@@ -101,6 +105,22 @@ func main() {
 	if opt.PrintVersion {
 		fmt.Println(version)
 		os.Exit(0)
+	}
+	if opt.CheckCN != "" {
+		if list, _ := loadCNRanges(opt.CheckCN); list == nil {
+			fmt.Fprintln(os.Stderr, "invalid CN GeoIP file")
+			os.Exit(1)
+		}
+		return
+	}
+	if opt.DNSCatalog != "" {
+		// Keep stdout exclusively for the LuCI JSON response.
+		mlog.InfoWriter().Replace(zapcore.Lock(os.Stderr))
+		if err := runCatalog(opt.DNSCatalog); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		return
 	}
 
 	cd() // change wd for cmd line arguments
@@ -341,11 +361,11 @@ func initEntry() (handler.ExecutableChainNode, error) {
 		if err != nil {
 			return nil, fmt.Errorf("failed to parse upstream, %w", err)
 		}
-		p, err := fastforward.Init(handler.NewBP("upstream", fastforward.PluginType), args)
+		p, err := newForwarder("upstream", args)
 		if err != nil {
 			return nil, fmt.Errorf("failed to init upstream, %w", err)
 		}
-		route = append(route, p.(handler.Executable))
+		route = append(route, p)
 	} else {
 		if len(opt.LocalUpstream) == 0 {
 			return nil, errors.New("missing local upstream")
@@ -362,22 +382,22 @@ func initEntry() (handler.ExecutableChainNode, error) {
 		if err != nil {
 			return nil, fmt.Errorf("failed to parse local upstream, %w", err)
 		}
-		p, err := fastforward.Init(handler.NewBP("local_upstream", fastforward.PluginType), args)
+		p, err := newForwarder("local_upstream", args)
 		if err != nil {
 			return nil, fmt.Errorf("failed to init local upstream, %w", err)
 		}
-		localFastForward = p.(handler.Executable)
+		localFastForward = p
 
 		// init remote upstream
 		args, err = initFastForwardArgs(opt.RemoteUpstream)
 		if err != nil {
 			return nil, fmt.Errorf("failed to parse remote upstream, %w", err)
 		}
-		p, err = fastforward.Init(handler.NewBP("remote_upstream", fastforward.PluginType), args)
+		p, err = newForwarder("remote_upstream", args)
 		if err != nil {
 			return nil, fmt.Errorf("failed to init remote upstream, %w", err)
 		}
-		remoteFastForward = p.(handler.Executable)
+		remoteFastForward = p
 
 		var localIPMatcher handler.Matcher
 		var localDomainMatcher handler.Matcher
