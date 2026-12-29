@@ -250,3 +250,11 @@ mosdns-cn 会根据用户提供的数据采用以下分流模式。
 - [miekg/dns](https://github.com/miekg/dns): [LICENSE](https://github.com/miekg/dns/blob/master/LICENSE)
 - [jessevdk/go-flags](https://github.com/jessevdk/go-flags): [BSD-3-Clause License](https://github.com/jessevdk/go-flags/blob/master/LICENSE)
 - [kardianos/service](https://github.com/kardianos/service): [zlib](https://github.com/kardianos/service/blob/master/LICENSE)
+
+## 查询日志与上游统计
+
+使用 `--monitor-socket /var/run/mosdns-cn.sock` 启用本机统计。加上 `--query-log` 开启内存查询日志，`--query-log-size` 默认为 1000，可设为 1 到 10000。仅指定 `--query-log` 时使用上述默认套接字路径。请将套接字放在受信任的目录中。可用 `--query-log-fields client,upstream,duration,answers` 选择选填字段，`none` 表示全部省略。查询名称、时间、类型、分流原因和状态仍会记录。
+
+套接字权限为 0600，每次连接接收一个 JSON 对象并返回一行 JSON。示例请求为 `{"Action":"list","Before":0,"Search":""}`。按最新优先返回最多 50 条记录，下一页传最后一条的 ID。操作 `clear` 清空日志，`reset` 只重置上游计数。日志和统计随进程退出清空，与调试日志相互独立。测速子进程不会计入后台服务的统计。
+
+使用 `{"Action":"stats","Window":10,"Slot":0}` 获取上游汇总和趋势，不返回单条查询记录。Window 以分钟计，5、10 按 1 分钟，15、30、60 按 5 分钟，360、720、1440 按 30 分钟聚合。Window 为 0 时展示累计值和最近一天的趋势。Slot 为 0 时返回全部上游合计趋势，正整数对应统计表中从 1 开始的上游序号。最近五分钟的健康样本位于各行的 Recent。统计包含当前尚未结束的时间桶，边界按时钟对齐。上游采用计入其响应完成的时间桶，取消不计入成功率。重置统计会清空所有桶和累计值。

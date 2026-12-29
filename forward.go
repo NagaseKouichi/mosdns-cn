@@ -5,6 +5,7 @@ import (
 	"crypto/x509"
 	"fmt"
 	"strings"
+	"time"
 
 	"github.com/IrineSistiana/mosdns/v3/dispatcher/handler"
 	"github.com/IrineSistiana/mosdns/v3/dispatcher/pkg/bundled_upstream"
@@ -22,7 +23,7 @@ func newForwarder(name string, args *fastforward.Args) (handler.Executable, erro
 	bp := handler.NewBP(name, fastforward.PluginType)
 	for _, c := range args.Upstream {
 		if isDoQ(c.Addr) {
-			return newDoQGroup(bp, args)
+			return newGroup(bp, args, nil, name)
 		}
 	}
 	return legacyForwarder(bp, args)
@@ -36,8 +37,15 @@ func legacyForwarder(bp *handler.BP, args *fastforward.Args) (handler.Executable
 	return p.(handler.Executable), nil
 }
 
+func (m *monitor) forwarder(name string, args *fastforward.Args) (handler.Executable, error) {
+	if m == nil {
+		return newForwarder(name, args)
+	}
+	return newGroup(handler.NewBP(name, fastforward.PluginType), args, m, name)
+}
+
 // Use the v3 parallel selector across all protocols, preserving order and trust.
-func newDoQGroup(bp *handler.BP, args *fastforward.Args) (handler.Executable, error) {
+func newGroup(bp *handler.BP, args *fastforward.Args, m *monitor, name string) (handler.Executable, error) {
 	var roots *x509.CertPool
 	var err error
 	if len(args.CA) > 0 {
@@ -48,7 +56,10 @@ func newDoQGroup(bp *handler.BP, args *fastforward.Args) (handler.Executable, er
 	}
 	var servers []bundled_upstream.Upstream
 	for _, c := range args.Upstream {
-		s := &groupServer{config: c}
+		s := &groupServer{config: c, monitor: m}
+		if m != nil {
+			s.slot = m.register(name, c)
+		}
 		if isDoQ(c.Addr) {
 			u, err := newDoQ(c, roots)
 			if err != nil {
@@ -74,6 +85,8 @@ func newDoQGroup(bp *handler.BP, args *fastforward.Args) (handler.Executable, er
 }
 
 type groupServer struct {
+	monitor  *monitor
+	slot     int
 	config   *fastforward.UpstreamConfig
 	exchange func(context.Context, *dns.Msg) (*dns.Msg, error)
 }
@@ -81,7 +94,13 @@ type groupServer struct {
 func (s *groupServer) Address() string { return s.config.Addr }
 func (s *groupServer) Trusted() bool   { return s.config.Trusted }
 func (s *groupServer) Exchange(ctx context.Context, q *dns.Msg) (*dns.Msg, error) {
-	return s.exchange(ctx, q)
+	if s.monitor == nil {
+		return s.exchange(ctx, q)
+	}
+	start := time.Now()
+	r, err := s.exchange(ctx, q)
+	s.monitor.exchange(ctx, s.slot, start, r, err)
+	return r, err
 }
 
 type forwardGroup struct {

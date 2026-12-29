@@ -55,6 +55,10 @@ import (
 var version = "dev/unknown"
 
 type Opt struct {
+	MonitorSocket     string   `long:"monitor-socket" description:"Local Unix socket for upstream statistics and query history" yaml:"monitor_socket"`
+	QueryLog          bool     `long:"query-log" description:"Keep a bounded in-memory DNS query log" yaml:"query_log"`
+	QueryLogSize      int      `long:"query-log-size" default:"1000" description:"Query log capacity (1-10000)" yaml:"query_log_size"`
+	QueryLogFields    string   `long:"query-log-fields" default:"client,upstream,duration,answers" description:"Optional fields to retain, or none" yaml:"query_log_fields"`
 	CheckCN           string   `long:"check-cn" description:"Validate a downloaded CN GeoIP file and exit" yaml:"-"`
 	DNSCatalog        string   `long:"dns-catalog" description:"LuCI DNS directory: list, update, manual, remove or comma-separated endpoint IDs" yaml:"-"`
 	CatalogEntries    string   `long:"catalog-entries" description:"Manual DNS URLs or ID for removal" yaml:"-"`
@@ -266,9 +270,35 @@ func run() {
 	mlog.S().Infof("mosdns-cn ver: %s", version)
 	mlog.S().Infof("arch: %s, os: %s, go: %s", runtime.GOARCH, runtime.GOOS, runtime.Version())
 
-	entry, err := initEntry()
+	var mon *monitor
+	if opt.QueryLog && opt.MonitorSocket == "" {
+		opt.MonitorSocket = "/var/run/mosdns-cn.sock"
+	}
+	if opt.MonitorSocket != "" {
+		size := 0
+		if opt.QueryLog {
+			size = opt.QueryLogSize
+		}
+		if opt.QueryLog && (size < 1 || size > 10000) {
+			mlog.S().Fatal("query-log-size must be 1-10000")
+		}
+		var err error
+		mon, err = newMonitor(size, opt.QueryLogFields)
+		if err != nil {
+			mlog.S().Fatal(err)
+		}
+	}
+	entry, err := initEntry(mon)
 	if err != nil {
 		mlog.S().Fatalf("failed to init entry, %v", err)
+	}
+	if mon != nil {
+		l, err := mon.listen(opt.MonitorSocket)
+		if err != nil {
+			mlog.S().Errorf("monitor socket unavailable: %v", err)
+		} else {
+			defer l.Close()
+		}
 	}
 	h := &dns_handler.DefaultHandler{
 		Logger: mlog.L().Named("dns_handler"),
@@ -320,8 +350,14 @@ func addFilePrefix(ss []string) []string {
 	return o
 }
 
-func initEntry() (handler.ExecutableChainNode, error) {
+func initEntry(mon *monitor) (handler.ExecutableChainNode, error) {
 	route := make([]handler.Executable, 0)
+	mark := func(step handler.Executable, id uint) handler.Executable {
+		if mon == nil || len(mon.ring) == 0 {
+			return step
+		}
+		return markedStep{step, id}
+	}
 
 	if len(opt.Hosts) > 0 {
 		p, err := hosts.Init(handler.NewBP("hosts", hosts.PluginType), &hosts.Args{Hosts: addFilePrefix(opt.Hosts)})
@@ -352,7 +388,7 @@ func initEntry() (handler.ExecutableChainNode, error) {
 		if err != nil {
 			return nil, fmt.Errorf("failed to init cache, %w", err)
 		}
-		route = append(route, p.(handler.Executable))
+		route = append(route, mark(p.(handler.Executable), cacheMark))
 	}
 
 	// init upstream
@@ -361,7 +397,7 @@ func initEntry() (handler.ExecutableChainNode, error) {
 		if err != nil {
 			return nil, fmt.Errorf("failed to parse upstream, %w", err)
 		}
-		p, err := newForwarder("upstream", args)
+		p, err := mon.forwarder("upstream", args)
 		if err != nil {
 			return nil, fmt.Errorf("failed to init upstream, %w", err)
 		}
@@ -382,7 +418,7 @@ func initEntry() (handler.ExecutableChainNode, error) {
 		if err != nil {
 			return nil, fmt.Errorf("failed to parse local upstream, %w", err)
 		}
-		p, err := newForwarder("local_upstream", args)
+		p, err := mon.forwarder("local_upstream", args)
 		if err != nil {
 			return nil, fmt.Errorf("failed to init local upstream, %w", err)
 		}
@@ -393,7 +429,7 @@ func initEntry() (handler.ExecutableChainNode, error) {
 		if err != nil {
 			return nil, fmt.Errorf("failed to parse remote upstream, %w", err)
 		}
-		p, err = newForwarder("remote_upstream", args)
+		p, err = mon.forwarder("remote_upstream", args)
 		if err != nil {
 			return nil, fmt.Errorf("failed to init remote upstream, %w", err)
 		}
@@ -435,7 +471,7 @@ func initEntry() (handler.ExecutableChainNode, error) {
 		case localIPMatcher != nil:
 			// forward local domain to local upstream.
 			if localDomainMatcher != nil {
-				innerNode := handler.WrapExecutable(localFastForward)
+				innerNode := handler.WrapExecutable(mark(localFastForward, localDomainMark))
 				innerNode.LinkNext(handler.WrapExecutable(&end{}))
 				node := &executable_seq.IfNode{
 					ConditionMatcher: localDomainMatcher,
@@ -446,7 +482,7 @@ func initEntry() (handler.ExecutableChainNode, error) {
 
 			// forward remote domain to remote upstream.
 			if remoteDomainMatcher != nil {
-				innerNode := handler.WrapExecutable(remoteFastForward)
+				innerNode := handler.WrapExecutable(mark(remoteFastForward, remoteDomainMark))
 				innerNode.LinkNext(handler.WrapExecutable(&end{}))
 				node := &executable_seq.IfNode{
 					ConditionMatcher: remoteDomainMatcher,
@@ -457,7 +493,7 @@ func initEntry() (handler.ExecutableChainNode, error) {
 
 			// forward non A/AAAA query to local upstream.
 			m := executable_seq.NagateMatcher(msg_matcher.NewQTypeMatcher(elem.NewIntMatcher([]int{1, 28})))
-			innerNode := handler.WrapExecutable(localFastForward)
+			innerNode := handler.WrapExecutable(mark(localFastForward, nonAddressMark))
 			innerNode.LinkNext(handler.WrapExecutable(&end{}))
 			node := &executable_seq.IfNode{
 				ConditionMatcher: m,
@@ -466,7 +502,7 @@ func initEntry() (handler.ExecutableChainNode, error) {
 			route = append(route, node)
 
 			// distinguish local domain by ip
-			primaryRoot := handler.WrapExecutable(localFastForward)
+			primaryRoot := handler.WrapExecutable(mark(localFastForward, localIPMark))
 			primaryIf := &executable_seq.IfNode{
 				ConditionMatcher: executable_seq.NagateMatcher(localIPMatcher),
 				ExecutableNode:   handler.WrapExecutable(&dropResponse{}),
@@ -479,7 +515,7 @@ func initEntry() (handler.ExecutableChainNode, error) {
 			}
 			c := &executable_seq.FallbackConfig{
 				Primary:       primaryRoot,
-				Secondary:     handler.WrapExecutable(remoteFastForward),
+				Secondary:     handler.WrapExecutable(mark(remoteFastForward, fallbackMark)),
 				FastFallback:  localLatency,
 				AlwaysStandby: true,
 			}
@@ -490,7 +526,7 @@ func initEntry() (handler.ExecutableChainNode, error) {
 			route = append(route, fallbackNode)
 		case localDomainMatcher != nil && remoteDomainMatcher == nil:
 			// forward local domain to local upstream.
-			innerNode := handler.WrapExecutable(localFastForward)
+			innerNode := handler.WrapExecutable(mark(localFastForward, localDomainMark))
 			innerNode.LinkNext(handler.WrapExecutable(&end{}))
 			node := &executable_seq.IfNode{
 				ConditionMatcher: localDomainMatcher,
@@ -501,7 +537,7 @@ func initEntry() (handler.ExecutableChainNode, error) {
 			route = append(route, remoteFastForward)
 		case remoteDomainMatcher != nil && localDomainMatcher == nil:
 			// forward remote domain to remote upstream.
-			innerNode := handler.WrapExecutable(remoteFastForward)
+			innerNode := handler.WrapExecutable(mark(remoteFastForward, remoteDomainMark))
 			innerNode.LinkNext(handler.WrapExecutable(&end{}))
 			node := &executable_seq.IfNode{
 				ConditionMatcher: remoteDomainMatcher,
@@ -536,6 +572,9 @@ func initEntry() (handler.ExecutableChainNode, error) {
 
 	load_cache.GetCache().Purge()
 	debug.FreeOSMemory()
+	if mon != nil {
+		return handler.WrapExecutable(&observedEntry{mon, entry}), nil
+	}
 	return entry, nil
 }
 
